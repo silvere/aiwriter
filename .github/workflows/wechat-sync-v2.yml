@@ -24,18 +24,62 @@ on:
         default: false
 
 jobs:
+  plan:
+    # 空轮次不让 Mac mini 拉取整个仓库或访问 PyPI；确有候选时再使用固定出口。
+    runs-on: ubuntu-24.04
+    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository) }}
+    permissions:
+      contents: read
+    outputs:
+      pending: ${{ steps.check.outputs.result }}
+    steps:
+      - name: 查找未同步文章（只读）
+        id: check
+        uses: actions/github-script@v8
+        env:
+          TARGET_REF: ${{ github.event.workflow_run.head_branch || github.ref_name }}
+          EXPLICIT_POST: ${{ inputs.post }}
+        with:
+          retries: 3
+          script: |
+            if (process.env.EXPLICIT_POST) return true;
+            // 与 sync_drafts.py 的 --max-backfill-days 保持一致；只作保守的空轮次过滤。
+            const floor = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+            try {
+              const {data} = await github.rest.git.getTree({
+                ...context.repo, tree_sha: process.env.TARGET_REF, recursive: '1',
+              });
+              if (data.truncated) return true; // 树不完整时交给真实任务，绝不据此跳过。
+              const files = new Set(data.tree.filter(x => x.type === 'blob').map(x => x.path));
+              for (const file of files) {
+                const match = /^posts\/([^/]+)\/[^/]+\/article\.html$/.exec(file);
+                if (match && match[1] >= floor && !files.has(file.replace(/article\.html$/, '.wechat-sync.json'))) return true;
+              }
+              core.notice('没有待同步文章；无需启动 Mac mini。');
+              return false;
+            } catch (_) {
+              core.warning('预检不可用，转交完整同步任务。');
+              return true;
+            }
+
   sync:
+    needs: plan
+    if: ${{ needs.plan.outputs.pending == 'true' }}
     runs-on: self-hosted
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     permissions:
       contents: write
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: http.version
+          GIT_CONFIG_VALUE_0: HTTP/1.1
         with:
           ref: ${{ github.event.workflow_run.head_branch || github.ref_name }}
-          fetch-depth: 30
+          fetch-depth: 1
+          fetch-tags: false
 
       - name: Setup Python
         run: |
@@ -49,8 +93,7 @@ jobs:
 
       - name: Install AIWriter
         run: |
-          python -m pip install --upgrade pip
-          pip install -e '.[wechat]'
+          python -m pip install --disable-pip-version-check --timeout 60 --retries 6 -e '.[wechat]'
 
       - name: 写 stub config
         run: |
